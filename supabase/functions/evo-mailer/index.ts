@@ -550,6 +550,49 @@ serve(async (req) => {
   const payload = (await req.json().catch(() => null)) as any;
   if (!payload?.type) return json({ error: "bad_payload" }, 400);
 
+  const isTeacherSubscriptionInsert =
+    payload.type === "INSERT" &&
+    String(payload.table || "") === "teacher_subscriptions" &&
+    payload.record?.teacher_id;
+
+  if (payload.type === "teacher_account_created" || isTeacherSubscriptionInsert) {
+    const record = payload.record || {};
+    const userId = String(payload.user_id || record.teacher_id || "");
+    const createdAt = String(payload.created_at || record.created_at || new Date().toISOString());
+    const info = await getAdminSignupInfo({ ...payload, role: "teacher" }, userId, String(payload.user_email || ""));
+    const userEmail = String(payload.user_email || info.profile?.email || "");
+    const fullName = String(payload.full_name || info.profile?.full_name || "");
+    const status = String(payload.subscription_status || record.status || info.teacherSubscription?.status || "teacher");
+    const trialEndsAt = String(payload.trial_ends_at || record.trial_ends_at || info.teacherSubscription?.trial_ends_at || "");
+    const subject = `[teacher-account] Teacher account created: ${userEmail || userId}`;
+
+    const html = `<div style="font-family:system-ui;line-height:1.55">
+      <h2 style="margin:0 0 10px">Teacher account created</h2>
+      <p style="margin:0 0 14px">
+        <span style="display:inline-block;background:#111827;color:#ffffff;border-radius:999px;padding:7px 12px;font-weight:800">
+          teacher-account
+        </span>
+      </p>
+      <p><b>Email:</b> ${escapeHtml(userEmail || "—")}</p>
+      <p><b>Name:</b> ${escapeHtml(fullName || "—")}</p>
+      <p><b>User ID:</b> ${escapeHtml(userId || "—")}</p>
+      <p><b>Role:</b> teacher</p>
+      <p><b>Subscription status:</b> ${escapeHtml(status || "—")}</p>
+      <p><b>Teacher trial ends:</b> ${escapeHtml(trialEndsAt || "—")}</p>
+      <p><b>Created:</b> ${escapeHtml(createdAt || "—")}</p>
+    </div>`;
+
+    const res = await sendResendEmail({
+      to: ADMIN_NOTIFY_EMAIL,
+      subject,
+      html,
+      text: `[teacher-account] Teacher account created: ${userEmail || userId} (id: ${userId}) status: ${status} trial ends: ${trialEndsAt}`,
+      idempotencyKey: `teacher_account_created:${userId}:${createdAt}`,
+    });
+
+    return json(res, res.ok ? 200 : 500);
+  }
+
   if (payload.type === "admin_signup") {
     const userId = String(payload.user_id || "");
     const userEmail = String(payload.user_email || "");

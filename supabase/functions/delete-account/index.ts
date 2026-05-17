@@ -2,11 +2,100 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
+type SupabaseAdmin = ReturnType<typeof createClient>;
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+
+function uniq(values: Array<string | null | undefined>) {
+  return [...new Set(values.filter((value): value is string => !!value))];
+}
+
+function chunk<T>(items: T[], size = 100) {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+async function selectIds(
+  admin: SupabaseAdmin,
+  table: string,
+  column: string,
+  value: string,
+) {
+  const { data, error } = await admin.from(table).select("id").eq(column, value);
+  if (error) throw new Error(`Failed selecting ${table}.${column}: ${error.message}`);
+  return uniq((data || []).map((row: { id?: string | null }) => row.id));
+}
+
+async function selectRows<T>(
+  query: PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+  label: string,
+) {
+  const { data, error } = await query;
+  if (error) throw new Error(`Failed selecting ${label}: ${error.message}`);
+  return data || [];
+}
+
+async function deleteEq(
+  admin: SupabaseAdmin,
+  table: string,
+  column: string,
+  value: string,
+) {
+  const { error } = await admin.from(table).delete().eq(column, value);
+  if (error) throw new Error(`Failed deleting ${table}.${column}: ${error.message}`);
+}
+
+async function deleteIn(
+  admin: SupabaseAdmin,
+  table: string,
+  column: string,
+  values: string[],
+) {
+  const ids = uniq(values);
+  for (const part of chunk(ids)) {
+    if (!part.length) continue;
+    const { error } = await admin.from(table).delete().in(column, part);
+    if (error) throw new Error(`Failed deleting ${table}.${column}: ${error.message}`);
+  }
+}
+
+async function updateIn(
+  admin: SupabaseAdmin,
+  table: string,
+  column: string,
+  values: string[],
+  patch: Record<string, unknown>,
+) {
+  const ids = uniq(values);
+  for (const part of chunk(ids)) {
+    if (!part.length) continue;
+    const { error } = await admin.from(table).update(patch).in(column, part);
+    if (error) throw new Error(`Failed updating ${table}.${column}: ${error.message}`);
+  }
+}
+
+async function removeStorageFiles(
+  admin: SupabaseAdmin,
+  bucket: string,
+  paths: string[],
+  warnings: string[],
+) {
+  const cleanPaths = uniq(paths.map((path) => String(path || "").trim()));
+  for (const part of chunk(cleanPaths)) {
+    if (!part.length) continue;
+    const { error } = await admin.storage.from(bucket).remove(part);
+    if (error) {
+      warnings.push(`Storage cleanup warning for ${bucket}: ${error.message}`);
+    }
+  }
+}
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -70,40 +159,195 @@ serve(async (req) => {
       global: { headers: { Authorization: `Bearer ${SRK}` } },
     });
 
-    // ===== Delete user-related rows first (IMPORTANT ORDER) =====
-    // cards -> modules (cards may reference modules via module_id)
-    // telemetry_events independent
-    let e: { message: string } | null = null;
+    const warnings: string[] = [];
 
-    // cards
-    ({ error: e } = await admin.from("cards").delete().eq("user_id", userId));
-    if (e) {
-      return new Response(JSON.stringify({ error: "Failed deleting cards", details: e.message }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    // ===== Collect user-owned / user-linked records before deleting children =====
+    const [
+      personalModuleIds,
+      teacherAssignmentIds,
+      teacherTemplateIds,
+      classroomModuleIds,
+      teacherLiveSessionIds,
+      studentLiveSessionIds,
+      participantRows,
+      teacherAssignmentResourceRows,
+      studentSubmissionRows,
+      liveMessageRowsBySender,
+    ] = await Promise.all([
+      selectIds(admin, "modules", "user_id", userId),
+      selectIds(admin, "assignments", "teacher_id", userId),
+      selectIds(admin, "assignment_templates", "teacher_id", userId),
+      selectIds(admin, "classroom_vocab_modules", "teacher_id", userId),
+      selectIds(admin, "live_sessions", "teacher_id", userId),
+      selectIds(admin, "live_sessions", "student_id", userId),
+      selectRows<{ session_id: string }>(
+        admin.from("live_session_participants").select("session_id").eq("user_id", userId),
+        "live_session_participants",
+      ),
+      selectRows<{ file_path: string | null }>(
+        admin.from("assignment_resources").select("file_path").eq("teacher_id", userId),
+        "assignment_resources",
+      ),
+      selectRows<{ file_path: string | null }>(
+        admin.from("assignment_submissions").select("file_path").eq("student_id", userId),
+        "assignment_submissions",
+      ),
+      selectRows<{ file_path: string | null }>(
+        admin.from("live_session_messages").select("file_path").eq("sender_user_id", userId),
+        "live_session_messages",
+      ),
+    ]);
 
-    // modules
-    ({ error: e } = await admin.from("modules").delete().eq("user_id", userId));
-    if (e) {
-      return new Response(JSON.stringify({ error: "Failed deleting modules", details: e.message }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    const liveSessionIds = uniq([
+      ...teacherLiveSessionIds,
+      ...studentLiveSessionIds,
+      ...participantRows.map((row) => row.session_id),
+    ]);
 
-    // telemetry_events (optional: delete полностью)
-    ({ error: e } = await admin.from("telemetry_events").delete().eq("user_id", userId));
-    if (e) {
-      return new Response(
-        JSON.stringify({ error: "Failed deleting telemetry_events", details: e.message }),
-        {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        }
-      );
-    }
+    const [
+      assignmentResourceRows,
+      assignmentSubmissionRows,
+      liveMessageRowsBySession,
+      classroomAssignmentsAsTeacher,
+      classroomAssignmentsAsStudent,
+      classroomAssignmentRows,
+      classroomCardRows,
+    ] = await Promise.all([
+      teacherAssignmentIds.length
+        ? selectRows<{ file_path: string | null }>(
+          admin.from("assignment_resources").select("file_path").in("assignment_id", teacherAssignmentIds),
+          "assignment_resources by assignment",
+        )
+        : Promise.resolve([]),
+      teacherAssignmentIds.length
+        ? selectRows<{ file_path: string | null }>(
+          admin.from("assignment_submissions").select("file_path").in("assignment_id", teacherAssignmentIds),
+          "assignment_submissions by assignment",
+        )
+        : Promise.resolve([]),
+      liveSessionIds.length
+        ? selectRows<{ file_path: string | null }>(
+          admin.from("live_session_messages").select("file_path").in("session_id", liveSessionIds),
+          "live_session_messages by session",
+        )
+        : Promise.resolve([]),
+      selectRows<{ id: string }>(
+        admin.from("classroom_vocab_assignments").select("id").eq("teacher_id", userId),
+        "classroom_vocab_assignments as teacher",
+      ),
+      selectRows<{ id: string }>(
+        admin.from("classroom_vocab_assignments").select("id").eq("student_id", userId),
+        "classroom_vocab_assignments as student",
+      ),
+      classroomModuleIds.length
+        ? selectRows<{ id: string }>(
+          admin.from("classroom_vocab_assignments").select("id").in("module_id", classroomModuleIds),
+          "classroom_vocab_assignments by module",
+        )
+        : Promise.resolve([]),
+      classroomModuleIds.length
+        ? selectRows<{ id: string }>(
+          admin.from("classroom_vocab_cards").select("id").in("module_id", classroomModuleIds),
+          "classroom_vocab_cards by module",
+        )
+        : Promise.resolve([]),
+    ]);
+
+    const classroomAssignmentIds = uniq([
+      ...classroomAssignmentsAsTeacher.map((row) => row.id),
+      ...classroomAssignmentsAsStudent.map((row) => row.id),
+      ...classroomAssignmentRows.map((row) => row.id),
+    ]);
+    const classroomCardIds = uniq(classroomCardRows.map((row) => row.id));
+
+    await Promise.all([
+      removeStorageFiles(
+        admin,
+        "assignment-resources",
+        [
+          ...teacherAssignmentResourceRows.map((row) => row.file_path || ""),
+          ...assignmentResourceRows.map((row) => row.file_path || ""),
+        ],
+        warnings,
+      ),
+      removeStorageFiles(
+        admin,
+        "assignment-submissions",
+        [
+          ...studentSubmissionRows.map((row) => row.file_path || ""),
+          ...assignmentSubmissionRows.map((row) => row.file_path || ""),
+        ],
+        warnings,
+      ),
+      removeStorageFiles(
+        admin,
+        "live-chat-files",
+        [
+          ...liveMessageRowsBySender.map((row) => row.file_path || ""),
+          ...liveMessageRowsBySession.map((row) => row.file_path || ""),
+        ],
+        warnings,
+      ),
+    ]);
+
+    // ===== Delete student/teacher dashboard children first =====
+    await deleteEq(admin, "assignment_comments", "author_id", userId);
+    await deleteEq(admin, "assignment_comments", "student_id", userId);
+    await deleteIn(admin, "assignment_comments", "assignment_id", teacherAssignmentIds);
+
+    await deleteEq(admin, "assignment_submissions", "student_id", userId);
+    await deleteIn(admin, "assignment_submissions", "assignment_id", teacherAssignmentIds);
+
+    await deleteEq(admin, "assignment_recipients", "student_id", userId);
+    await updateIn(admin, "assignment_recipients", "reviewed_by", [userId], { reviewed_by: null });
+    await deleteIn(admin, "assignment_recipients", "assignment_id", teacherAssignmentIds);
+
+    await deleteEq(admin, "assignment_resources", "teacher_id", userId);
+    await deleteIn(admin, "assignment_resources", "assignment_id", teacherAssignmentIds);
+
+    await deleteIn(admin, "assignments", "id", teacherAssignmentIds);
+    await updateIn(admin, "assignments", "cards_module_id", personalModuleIds, { cards_module_id: null });
+    await updateIn(admin, "assignments", "template_id", teacherTemplateIds, { template_id: null });
+    await deleteIn(admin, "assignment_templates", "id", teacherTemplateIds);
+
+    // ===== Delete classroom vocabulary teacher/student data =====
+    await deleteEq(admin, "classroom_vocab_card_progress", "student_id", userId);
+    await deleteIn(admin, "classroom_vocab_card_progress", "assignment_id", classroomAssignmentIds);
+    await deleteIn(admin, "classroom_vocab_card_progress", "card_id", classroomCardIds);
+
+    await deleteEq(admin, "classroom_vocab_assignments", "student_id", userId);
+    await deleteEq(admin, "classroom_vocab_assignments", "teacher_id", userId);
+    await deleteIn(admin, "classroom_vocab_assignments", "module_id", classroomModuleIds);
+
+    await deleteIn(admin, "classroom_vocab_cards", "module_id", classroomModuleIds);
+    await deleteIn(admin, "classroom_vocab_modules", "id", classroomModuleIds);
+
+    // ===== Delete live lesson data =====
+    await deleteEq(admin, "live_session_messages", "sender_user_id", userId);
+    await deleteIn(admin, "live_session_messages", "session_id", liveSessionIds);
+
+    await deleteEq(admin, "live_session_participants", "user_id", userId);
+    await deleteIn(admin, "live_session_participants", "session_id", liveSessionIds);
+
+    await deleteEq(admin, "live_sessions", "teacher_id", userId);
+    await deleteEq(admin, "live_sessions", "student_id", userId);
+
+    // ===== Delete account, billing and self-study data =====
+    await deleteEq(admin, "teacher_students", "student_id", userId);
+    await deleteEq(admin, "teacher_students", "teacher_id", userId);
+
+    await deleteEq(admin, "teacher_payments", "teacher_id", userId);
+    await deleteEq(admin, "teacher_subscriptions", "teacher_id", userId);
+
+    await deleteEq(admin, "cards", "user_id", userId);
+    await deleteEq(admin, "modules", "user_id", userId);
+    await deleteEq(admin, "telemetry_events", "user_id", userId);
+    await deleteEq(admin, "user_emails", "user_id", userId);
+    await deleteEq(admin, "user_learning_events", "user_id", userId);
+    await deleteEq(admin, "user_lesson_progress", "user_id", userId);
+    await deleteEq(admin, "user_nudge_log", "user_id", userId);
+
+    await deleteEq(admin, "profiles", "id", userId);
 
     // ===== Finally delete auth user =====
     const { error: delErr } = await admin.auth.admin.deleteUser(userId);
@@ -114,7 +358,7 @@ serve(async (req) => {
       });
     }
 
-    return new Response(JSON.stringify({ ok: true }), {
+    return new Response(JSON.stringify({ ok: true, warnings }), {
       status: 200,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
