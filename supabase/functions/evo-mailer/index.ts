@@ -542,10 +542,13 @@ serve(async (req) => {
     return json({ error: "method_not_allowed" }, 405);
   }
 
-  if (EVO_CRON_SECRET) {
-    const secret = req.headers.get("x-evo-secret") || "";
-    if (secret !== EVO_CRON_SECRET) return json({ error: "unauthorized" }, 401);
+  if (!EVO_CRON_SECRET) {
+    console.error("[evo-mailer] EVO_CRON_SECRET is not configured");
+    return json({ error: "server_misconfigured" }, 500);
   }
+
+  const secret = req.headers.get("x-evo-secret") || "";
+  if (secret !== EVO_CRON_SECRET) return json({ error: "unauthorized" }, 401);
 
   const payload = (await req.json().catch(() => null)) as any;
   if (!payload?.type) return json({ error: "bad_payload" }, 400);
