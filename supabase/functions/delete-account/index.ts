@@ -22,6 +22,35 @@ function chunk<T>(items: T[], size = 100) {
   return chunks;
 }
 
+function getEmailDomain(email: string | null | undefined) {
+  const normalized = String(email || "").trim().toLowerCase();
+  const at = normalized.lastIndexOf("@");
+  return at > -1 ? normalized.slice(at + 1) : null;
+}
+
+async function sha256Hex(value: string) {
+  const input = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", input);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function countEq(
+  admin: SupabaseAdmin,
+  table: string,
+  column: string,
+  value: string,
+) {
+  const { count, error } = await admin
+    .from(table)
+    .select("id", { count: "exact", head: true })
+    .eq(column, value);
+
+  if (error) throw new Error(`Failed counting ${table}.${column}: ${error.message}`);
+  return count ?? 0;
+}
+
 async function selectIds(
   admin: SupabaseAdmin,
   table: string,
@@ -97,6 +126,167 @@ async function removeStorageFiles(
   }
 }
 
+async function logDeletedTeacherAccount(
+  admin: SupabaseAdmin,
+  params: {
+    userId: string;
+    originalEmail: string | null | undefined;
+    deletedEmail: string;
+    detachedStudents: number;
+    preserved: Record<string, number>;
+    warnings: string[];
+  },
+) {
+  const normalizedEmail = String(params.originalEmail || "").trim().toLowerCase();
+  const emailHash = normalizedEmail ? await sha256Hex(normalizedEmail) : null;
+
+  const { error } = await admin.from("deleted_accounts").insert({
+    user_id: params.userId,
+    original_role: "teacher",
+    deleted_profile_email: params.deletedEmail,
+    original_email_sha256: emailHash,
+    original_email_domain: getEmailDomain(normalizedEmail),
+    deletion_mode: "teacher_safe_delete",
+    deleted_by: "self",
+    detached_students: params.detachedStudents,
+    preserved: params.preserved,
+    warnings: params.warnings,
+    metadata: {
+      edge_function: "delete-account",
+      profile_kept_for_history: true,
+    },
+  });
+
+  if (error) {
+    params.warnings.push(`Deleted accounts log warning: ${error.message}`);
+  }
+}
+
+async function softDeleteTeacherAccount(
+  admin: SupabaseAdmin,
+  userId: string,
+  originalEmail: string | null | undefined,
+  warnings: string[],
+) {
+  const nowIso = new Date().toISOString();
+  const deletedEmail = `deleted-teacher-${userId}@deleted.evo-english.local`;
+
+  const [
+    linkedStudents,
+    preservedAssignments,
+    preservedAssignmentResources,
+    preservedAssignmentTemplates,
+    preservedClassroomModules,
+    preservedClassroomAssignments,
+  ] = await Promise.all([
+    countEq(admin, "teacher_students", "teacher_id", userId),
+    countEq(admin, "assignments", "teacher_id", userId),
+    countEq(admin, "assignment_resources", "teacher_id", userId),
+    countEq(admin, "assignment_templates", "teacher_id", userId),
+    countEq(admin, "classroom_vocab_modules", "teacher_id", userId),
+    countEq(admin, "classroom_vocab_assignments", "teacher_id", userId),
+  ]);
+
+  const preserved = {
+    assignments: preservedAssignments,
+    assignment_resources: preservedAssignmentResources,
+    assignment_templates: preservedAssignmentTemplates,
+    classroom_vocab_modules: preservedClassroomModules,
+    classroom_vocab_assignments: preservedClassroomAssignments,
+  };
+
+  /*
+    Teacher deletion is intentionally conservative.
+    Students keep assignment history, files, comments, templates and vocabulary
+    modules that were already sent to them. We only detach the teacher account
+    from active students and remove account/billing/private operational data.
+  */
+  await deleteEq(admin, "teacher_students", "teacher_id", userId);
+
+  const { error: liveErr } = await admin
+    .from("live_sessions")
+    .update({
+      status: "ended",
+      ended_at: nowIso,
+      updated_at: nowIso,
+    })
+    .eq("teacher_id", userId)
+    .neq("status", "ended");
+
+  if (liveErr) {
+    warnings.push(`Live session cleanup warning: ${liveErr.message}`);
+  }
+
+  await deleteEq(admin, "teacher_payments", "teacher_id", userId);
+  await deleteEq(admin, "teacher_subscriptions", "teacher_id", userId);
+  await deleteEq(admin, "telemetry_events", "user_id", userId);
+  await deleteEq(admin, "user_emails", "user_id", userId);
+  await deleteEq(admin, "user_learning_events", "user_id", userId);
+  await deleteEq(admin, "user_lesson_progress", "user_id", userId);
+  await deleteEq(admin, "user_nudge_log", "user_id", userId);
+
+  let profileUpdate = await admin
+    .from("profiles")
+    .update({
+      email: deletedEmail,
+      full_name: "Deleted teacher",
+      role: "deleted_teacher",
+      updated_at: nowIso,
+    })
+    .eq("id", userId);
+
+  if (profileUpdate.error) {
+    warnings.push(
+      `Could not set deleted_teacher role, keeping teacher role: ${profileUpdate.error.message}`,
+    );
+
+    profileUpdate = await admin
+      .from("profiles")
+      .update({
+        email: deletedEmail,
+        full_name: "Deleted teacher",
+        role: "teacher",
+        updated_at: nowIso,
+      })
+      .eq("id", userId);
+
+    if (profileUpdate.error) {
+      throw new Error(`Failed anonymizing teacher profile: ${profileUpdate.error.message}`);
+    }
+  }
+
+  const { error: delErr } = await admin.auth.admin.deleteUser(userId, true);
+  if (delErr) {
+    return new Response(JSON.stringify({ error: "Delete failed", details: delErr.message }), {
+      status: 400,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
+
+  await logDeletedTeacherAccount(admin, {
+    userId,
+    originalEmail,
+    deletedEmail,
+    detachedStudents: linkedStudents,
+    preserved,
+    warnings,
+  });
+
+  return new Response(
+    JSON.stringify({
+      ok: true,
+      mode: "teacher_safe_delete",
+      detached_students: linkedStudents,
+      preserved,
+      warnings,
+    }),
+    {
+      status: 200,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    },
+  );
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -160,6 +350,20 @@ serve(async (req) => {
     });
 
     const warnings: string[] = [];
+
+    const { data: profile, error: profileErr } = await admin
+      .from("profiles")
+      .select("id, role, email")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (profileErr) {
+      throw new Error(`Failed reading profile: ${profileErr.message}`);
+    }
+
+    if (profile?.role === "teacher") {
+      return await softDeleteTeacherAccount(admin, userId, profile.email, warnings);
+    }
 
     // ===== Collect user-owned / user-linked records before deleting children =====
     const [
