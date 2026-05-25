@@ -11,6 +11,10 @@ const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 
 const READING_A1_URL = "https://www.evo-english.com/reading-a1";
 const READING_A1_MARK = 101;
+const PRICING_LAUNCH_CAMPAIGN = "pricing_launch_2026_05_25";
+const PRICING_URL = "https://www.evo-english.com/pricing";
+const SUPPORT_EMAIL = "evoenglish@outlook.com";
+const SUPPORT_URL = "mailto:evoenglish@outlook.com?subject=Evo-English%20support";
 const LOGO_URL = "https://cdn.prod.website-files.com/67a07e06a921f402fbb0f302/69d3b9275423b805dd6487de_%D0%9B%D0%BE%D0%B3%D0%BE%D1%82%D0%B8%D0%BF%20Evo-English%20%D1%81%20%D1%81%D1%82%D0%B8%D0%BB%D0%B8%D0%B7%D0%BE%D0%B2%D0%B0%D0%BD%D0%BD%D1%8B%D0%BC%20%D0%BC%D0%BE%D0%B7%D0%B3%D0%BE%D0%BC.png";
 
 function json(data: unknown, status = 200) {
@@ -254,6 +258,97 @@ See you on Evo-English.`,
   };
 }
 
+function pickPricingLaunchNotice(unsubscribeUrl: string) {
+  return {
+    subject: "Evo-English pricing update and 14-day free access period",
+    html: `<div style="font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;max-width:640px;margin:0 auto;padding:24px;color:#111827;line-height:1.6">
+
+      <div style="margin:0 0 18px;text-align:center">
+        <img
+          src="${LOGO_URL}"
+          alt="Evo-English"
+          style="max-width:180px;height:auto;display:inline-block;border:0;outline:none;text-decoration:none"
+        />
+      </div>
+
+      <h2 style="margin:0 0 14px;font-size:28px;color:#111827;text-align:center">
+        Evo-English pricing update
+      </h2>
+
+      <p style="margin:0 0 14px">
+        Starting <strong>May 25, 2026</strong>, Evo-English is preparing paid monthly subscription plans for teachers and independent learners.
+      </p>
+
+      <p style="margin:0 0 14px">
+        Your account has a <strong>14-day free access period</strong>. It starts on <strong>May 25, 2026</strong> and ends on <strong>June 8, 2026</strong>.
+      </p>
+
+      <p style="margin:0 0 18px">
+        You will <strong>not</strong> be charged during this period unless you actively start a paid subscription. After a paid subscription is started and card payments are authorized, it renews automatically every month until canceled.
+      </p>
+
+      <div style="border:1px solid #dbe7f3;border-radius:12px;padding:16px;margin:0 0 18px;background:#f8fbff">
+        <p style="margin:0 0 8px"><strong>Teacher Starter:</strong> 13,900 ֏ / $37 / 2700 ₽ per month, up to 5 students</p>
+        <p style="margin:0 0 8px"><strong>Teacher Pro:</strong> 19,900 ֏ / $54 / 3950 ₽ per month, 6+ students</p>
+        <p style="margin:0"><strong>Self-study student:</strong> 3,900 ֏ / $10 / 790 ₽ per month</p>
+      </div>
+
+      <p style="margin:0 0 14px">
+        Students connected to a teacher can use teacher-assigned materials for free. Teacher subscriptions are for platform tools only; Evo-English does not collect private lesson payments between teachers and students.
+      </p>
+
+      <p style="margin:22px 0;text-align:center">
+        <a href="${PRICING_URL}" style="display:inline-block;background:#2563eb;color:#ffffff;text-decoration:none;padding:12px 18px;border-radius:10px;font-weight:800">
+          View pricing
+        </a>
+      </p>
+
+      <p style="margin:0 0 10px;color:#374151">
+        If you have questions, please contact us here: <a href="${SUPPORT_URL}" style="color:#2563eb">${SUPPORT_EMAIL}</a>
+      </p>
+
+      <p style="margin:0 0 10px;color:#374151">
+        Thank you for using Evo-English,<br>
+        <strong>The Evo-English team</strong>
+      </p>
+
+      <hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0">
+
+      <p style="font-size:12px;color:#6b7280;margin:0 0 8px">
+        You received this email because you created an account on Evo-English.
+      </p>
+
+      <p style="font-size:12px;margin:0">
+        <a href="${unsubscribeUrl}" style="color:#6b7280;text-decoration:underline">
+          Unsubscribe
+        </a>
+      </p>
+    </div>`,
+    text: `Evo-English pricing update
+
+Starting May 25, 2026, Evo-English is preparing paid monthly subscription plans for teachers and independent learners.
+
+Your account has a 14-day free access period. It starts on May 25, 2026 and ends on June 8, 2026.
+
+You will not be charged during this period unless you actively start a paid subscription. After a paid subscription is started and card payments are authorized, it renews automatically every month until canceled.
+
+Plans:
+- Teacher Starter: 13,900 ֏ / $37 / 2700 ₽ per month, up to 5 students
+- Teacher Pro: 19,900 ֏ / $54 / 3950 ₽ per month, 6+ students
+- Self-study student: 3,900 ֏ / $10 / 790 ₽ per month
+
+Students connected to a teacher can use teacher-assigned materials for free. Teacher subscriptions are for platform tools only; Evo-English does not collect private lesson payments between teachers and students.
+
+View pricing: ${PRICING_URL}
+Contact: ${SUPPORT_EMAIL}
+
+Unsubscribe: ${unsubscribeUrl}
+
+Thank you for using Evo-English,
+The Evo-English team`,
+  };
+}
+
 async function sendResendEmail(params: {
   to: string;
   subject: string;
@@ -360,6 +455,61 @@ async function insertReadingA1Log(userId: string) {
   if (!res.ok) {
     const txt = await res.text();
     throw new Error(`Failed to insert user_nudge_log: ${txt}`);
+  }
+}
+
+async function readCampaignLog(campaignKey: string, userId: string, email: string) {
+  const cleanEmail = email.trim().toLowerCase();
+  let query = `evo_email_campaign_log?select=id,status&campaign_key=eq.${encodeURIComponent(campaignKey)}&limit=1`;
+
+  if (userId) {
+    query += `&user_id=eq.${encodeURIComponent(userId)}`;
+  } else {
+    query += `&email=eq.${encodeURIComponent(cleanEmail)}`;
+  }
+
+  const res = await supabaseRest(query);
+  if (!res.ok) return null;
+
+  const rows = (await res.json().catch(() => [])) as Array<{
+    id: string;
+    status: string;
+  }>;
+
+  return rows.length ? rows[0] : null;
+}
+
+async function upsertCampaignLog(params: {
+  campaignKey: string;
+  userId: string;
+  email: string;
+  status: "sent" | "skipped" | "failed";
+  error?: string;
+  metadata?: Record<string, unknown>;
+}) {
+  const body = {
+    campaign_key: params.campaignKey,
+    user_id: params.userId || null,
+    email: params.email.trim().toLowerCase(),
+    status: params.status,
+    error: params.error || null,
+    sent_at: params.status === "sent" ? new Date().toISOString() : null,
+    metadata: params.metadata || {},
+    updated_at: new Date().toISOString(),
+  };
+
+  const res = await supabaseRest(
+    "evo_email_campaign_log?on_conflict=campaign_key,user_id",
+    {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify(body),
+    }
+  );
+
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Failed to write evo_email_campaign_log: ${txt}`);
   }
 }
 
@@ -530,6 +680,137 @@ idempotencyKey: `reading_a1_launch_v3:${userId}:${READING_A1_MARK}`,      });
   });
 }
 
+async function runPricingLaunchNotice(payload: any) {
+  let limit = Number(payload?.limit ?? 50);
+  if (!Number.isFinite(limit) || limit < 1) limit = 50;
+  if (limit > 100) limit = 100;
+
+  let offset = Number(payload?.offset ?? 0);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+
+  const onlyEmail = String(payload?.only_email || "").trim().toLowerCase();
+  const force = Boolean(payload?.force);
+
+  let query = "select=user_id,email,subscribed&order=created_at.asc";
+  if (onlyEmail) {
+    query += `&email=eq.${encodeURIComponent(onlyEmail)}&limit=1`;
+  } else {
+    query += `&limit=${limit}&offset=${offset}`;
+  }
+
+  const usersRes = await supabaseRest(`user_emails?${query}`);
+
+  if (!usersRes.ok) {
+    const txt = await usersRes.text();
+    throw new Error(`Failed to load user_emails: ${txt}`);
+  }
+
+  const users = (await usersRes.json()) as Array<{
+    user_id: string;
+    email: string;
+    subscribed?: boolean | null;
+  }>;
+
+  let sentCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+
+  for (const user of users) {
+    const userId = String(user?.user_id || "").trim();
+    const email = String(user?.email || "").trim().toLowerCase();
+
+    if (!userId || !email) {
+      failedCount++;
+      continue;
+    }
+
+    try {
+      if (user.subscribed === false) {
+        skippedCount++;
+        await upsertCampaignLog({
+          campaignKey: PRICING_LAUNCH_CAMPAIGN,
+          userId,
+          email,
+          status: "skipped",
+          error: "unsubscribed",
+          metadata: { reason: "unsubscribed" },
+        });
+        continue;
+      }
+
+      if (!force) {
+        const existing = await readCampaignLog(PRICING_LAUNCH_CAMPAIGN, userId, email);
+        if (existing?.status === "sent") {
+          skippedCount++;
+          continue;
+        }
+      }
+
+      const unsubscribeUrl = await buildUnsubscribeLink(userId, email);
+      const msg = pickPricingLaunchNotice(unsubscribeUrl);
+
+      const sendRes = await sendResendEmail({
+        to: email,
+        subject: msg.subject,
+        html: msg.html,
+        text: msg.text,
+        idempotencyKey: `${PRICING_LAUNCH_CAMPAIGN}:${userId}`,
+      });
+
+      if (!sendRes.ok) {
+        failedCount++;
+        await upsertCampaignLog({
+          campaignKey: PRICING_LAUNCH_CAMPAIGN,
+          userId,
+          email,
+          status: "failed",
+          error: `resend_failed_${sendRes.status}: ${JSON.stringify(sendRes.data)}`,
+        });
+        continue;
+      }
+
+      await upsertCampaignLog({
+        campaignKey: PRICING_LAUNCH_CAMPAIGN,
+        userId,
+        email,
+        status: "sent",
+        metadata: {
+          pricing_url: PRICING_URL,
+          free_access_starts: "2026-05-25",
+          free_access_ends: "2026-06-08",
+        },
+      });
+
+      sentCount++;
+    } catch (err) {
+      failedCount++;
+      try {
+        await upsertCampaignLog({
+          campaignKey: PRICING_LAUNCH_CAMPAIGN,
+          userId,
+          email,
+          status: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } catch {
+        // avoid hiding the original failure count behind log failures
+      }
+    }
+  }
+
+  return json({
+    ok: true,
+    campaign: PRICING_LAUNCH_CAMPAIGN,
+    pricing_url: PRICING_URL,
+    limit,
+    offset,
+    selected_count: users.length,
+    sent_count: sentCount,
+    skipped_count: skippedCount,
+    failed_count: failedCount,
+  });
+}
+
 serve(async (req) => {
   const url = new URL(req.url);
   const action = url.searchParams.get("action") || "";
@@ -654,6 +935,10 @@ serve(async (req) => {
 
   if (payload.type === "reading_a1_broadcast") {
     return await runReadingA1Broadcast(payload);
+  }
+
+  if (payload.type === "pricing_launch_notice") {
+    return await runPricingLaunchNotice(payload);
   }
 
   return json({ error: "unknown_type" }, 400);
