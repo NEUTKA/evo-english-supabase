@@ -17,6 +17,11 @@ import { getCorsHeaders } from "../_shared/cors.ts";
 const OPENAI_API_KEY = Deno.env.get("OPENAI_API_KEY")!;
 const OPENAI_BASE    = Deno.env.get("OPENAI_API_BASE") || "https://api.openai.com/v1";
 
+// Server-side Supabase credentials are provided automatically to Edge Functions.
+// They are used only for private usage telemetry and are never sent to the browser.
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+
 // Models
 const CHAT_MODEL     = Deno.env.get("OPENAI_CHAT_MODEL") || "gpt-4o-mini";
 const CLS_MODEL      = Deno.env.get("OPENAI_CLASSIFIER_MODEL") || CHAT_MODEL;
@@ -393,6 +398,223 @@ function isCefrLevel(value: string): value is CefrLevel {
   return CEFR_LEVELS.includes(value as CefrLevel);
 }
 
+
+type WritingPricing = {
+  input: number;
+  cachedInput: number;
+  output: number;
+  source: "env" | "known";
+};
+
+type WritingUsageSummary = {
+  logged: boolean;
+  prompt_tokens: number;
+  cached_input_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number | null;
+  pricing_source: "env" | "known" | "unknown";
+};
+
+function envNonNegativeNumber(name: string) {
+  const raw = Deno.env.get(name);
+  if (raw == null || raw.trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function getWritingPricing(model: string): WritingPricing | null {
+  const envInput = envNonNegativeNumber("OPENAI_WRITING_INPUT_USD_PER_1M");
+  const envCached = envNonNegativeNumber("OPENAI_WRITING_CACHED_INPUT_USD_PER_1M");
+  const envOutput = envNonNegativeNumber("OPENAI_WRITING_OUTPUT_USD_PER_1M");
+
+  if (envInput != null && envCached != null && envOutput != null) {
+    return {
+      input: envInput,
+      cachedInput: envCached,
+      output: envOutput,
+      source: "env",
+    };
+  }
+
+  const m = String(model || "").toLowerCase();
+
+  // Current standard API rates per 1M text tokens.
+  if (m === "gpt-4o-mini" || m.startsWith("gpt-4o-mini-")) {
+    return {
+      input: 0.15,
+      cachedInput: 0.075,
+      output: 0.60,
+      source: "known",
+    };
+  }
+
+  if (m === "gpt-4o" || m.startsWith("gpt-4o-")) {
+    return {
+      input: 2.50,
+      cachedInput: 1.25,
+      output: 10.00,
+      source: "known",
+    };
+  }
+
+  // For an unknown/future model, keep the real token counts but do not invent a cost.
+  // Set the three OPENAI_WRITING_*_USD_PER_1M secrets to enable exact cost calculation.
+  return null;
+}
+
+function safeTokenCount(value: unknown) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function parseJwtActor(req: Request): { user_id: string | null; user_role: string | null } {
+  try {
+    const auth = req.headers.get("Authorization") || "";
+    const token = auth.replace(/^Bearer\s+/i, "").trim();
+    const parts = token.split(".");
+    if (parts.length < 2) return { user_id: null, user_role: null };
+
+    let payload = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (payload.length % 4) payload += "=";
+
+    const obj = JSON.parse(atob(payload));
+    const sub = typeof obj?.sub === "string" ? obj.sub : "";
+    const role = typeof obj?.role === "string" ? obj.role : null;
+
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(sub);
+
+    return {
+      user_id: isUuid ? sub : null,
+      user_role: role,
+    };
+  } catch {
+    return { user_id: null, user_role: null };
+  }
+}
+
+async function logWritingUsage(
+  req: Request,
+  data: any,
+  info: {
+    level: CefrLevel;
+    lesson_slug: string;
+    word_count: number;
+    target_min_words: number;
+    target_max_words: number;
+    outcome: string;
+  },
+): Promise<WritingUsageSummary> {
+  const usage = data?.usage || {};
+
+  const promptTokens = safeTokenCount(usage?.prompt_tokens);
+  const cachedInputTokens = Math.min(
+    promptTokens,
+    safeTokenCount(usage?.prompt_tokens_details?.cached_tokens),
+  );
+  const completionTokens = safeTokenCount(usage?.completion_tokens);
+  const totalTokens =
+    safeTokenCount(usage?.total_tokens) || (promptTokens + completionTokens);
+
+  const model = sanitizeMeta(data?.model || WRITING_MODEL, 120) || WRITING_MODEL;
+  const pricing = getWritingPricing(model);
+
+  const uncachedInputTokens = Math.max(0, promptTokens - cachedInputTokens);
+
+  const inputCost = pricing
+    ? (uncachedInputTokens / 1_000_000) * pricing.input
+    : null;
+
+  const cachedInputCost = pricing
+    ? (cachedInputTokens / 1_000_000) * pricing.cachedInput
+    : null;
+
+  const outputCost = pricing
+    ? (completionTokens / 1_000_000) * pricing.output
+    : null;
+
+  const totalCost =
+    inputCost != null && cachedInputCost != null && outputCost != null
+      ? inputCost + cachedInputCost + outputCost
+      : null;
+
+  const summary: WritingUsageSummary = {
+    logged: false,
+    prompt_tokens: promptTokens,
+    cached_input_tokens: cachedInputTokens,
+    completion_tokens: completionTokens,
+    total_tokens: totalTokens,
+    total_cost_usd: totalCost,
+    pricing_source: pricing?.source || "unknown",
+  };
+
+  // Usage logging must never break learner feedback.
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    console.error("Writing usage log skipped: Supabase server credentials are unavailable");
+    return summary;
+  }
+
+  const actor = parseJwtActor(req);
+
+  const row = {
+    user_id: actor.user_id,
+    user_role: actor.user_role,
+    lesson_slug: info.lesson_slug,
+    level: info.level,
+    word_count: info.word_count,
+    model,
+    openai_request_id: sanitizeMeta(data?.id, 160) || null,
+    outcome: info.outcome,
+
+    prompt_tokens: promptTokens,
+    cached_input_tokens: cachedInputTokens,
+    completion_tokens: completionTokens,
+    total_tokens: totalTokens,
+
+    input_rate_usd_per_million: pricing?.input ?? null,
+    cached_input_rate_usd_per_million: pricing?.cachedInput ?? null,
+    output_rate_usd_per_million: pricing?.output ?? null,
+
+    input_cost_usd: inputCost,
+    cached_input_cost_usd: cachedInputCost,
+    output_cost_usd: outputCost,
+    total_cost_usd: totalCost,
+
+    metadata: {
+      pricing_source: pricing?.source || "unknown",
+      target_min_words: info.target_min_words,
+      target_max_words: info.target_max_words,
+      learner_text_stored: false,
+    },
+  };
+
+  try {
+    const logRes = await fetch(`${SUPABASE_URL}/rest/v1/writing_ai_usage`, {
+      method: "POST",
+      headers: {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        "Content-Type": "application/json",
+        "Prefer": "return=minimal",
+      },
+      body: JSON.stringify(row),
+    });
+
+    if (!logRes.ok) {
+      const details = await logRes.text();
+      console.error("Writing usage log failed", logRes.status, details);
+      return summary;
+    }
+
+    summary.logged = true;
+    return summary;
+  } catch (e) {
+    console.error("Writing usage log failed", e);
+    return summary;
+  }
+}
+
 function buildWritingSystemPrompt(level: CefrLevel) {
   return `
 You are Evo-English Writing Evaluator.
@@ -432,10 +654,11 @@ Important rules:
 `;
 }
 
-async function writingFeedback(body: WritingFeedbackRequest): Promise<{
+async function writingFeedback(body: WritingFeedbackRequest, req: Request): Promise<{
   level: CefrLevel;
   lesson_slug: string;
   feedback: WritingFeedback;
+  usage: WritingUsageSummary;
 }> {
   const level = sanitizeMeta(body.level, 2).toUpperCase();
   if (!isCefrLevel(level)) {
@@ -466,10 +689,22 @@ async function writingFeedback(body: WritingFeedbackRequest): Promise<{
     throw new Error("target_min_words and target_max_words must be valid positive numbers");
   }
 
+  const actualWordCount = countWords(text);
+
   // Reuse the existing moderation gate before sending learner writing to the evaluator.
   if (ENABLE_MODERATION) {
     const mod = await moderateText(text);
-    if (mod.flagged) throw new Error("Writing could not be checked");
+    if (mod.flagged) {
+      await logWritingUsage(req, { model: WRITING_MODEL }, {
+        level,
+        lesson_slug: lessonSlug,
+        word_count: actualWordCount,
+        target_min_words: targetMinWords,
+        target_max_words: targetMaxWords,
+        outcome: "moderation_blocked",
+      });
+      throw new Error("Writing could not be checked");
+    }
   }
 
   const lessonData = {
@@ -483,7 +718,7 @@ async function writingFeedback(body: WritingFeedbackRequest): Promise<{
     task,
     target_min_words: targetMinWords,
     target_max_words: targetMaxWords,
-    actual_word_count: countWords(text),
+    actual_word_count: actualWordCount,
     language_focus: languageFocus,
     requirements,
   };
@@ -520,22 +755,78 @@ ${text}
   });
 
   const data = await r.json();
-  if (!r.ok) throw new Error(data?.error?.message || "Writing feedback request failed");
+
+  if (!r.ok) {
+    await logWritingUsage(req, data, {
+      level,
+      lesson_slug: lessonSlug,
+      word_count: actualWordCount,
+      target_min_words: targetMinWords,
+      target_max_words: targetMaxWords,
+      outcome: "openai_error",
+    });
+    throw new Error(data?.error?.message || "Writing feedback request failed");
+  }
 
   const message = data?.choices?.[0]?.message;
-  if (message?.refusal) throw new Error("Writing feedback request was refused");
+
+  if (message?.refusal) {
+    await logWritingUsage(req, data, {
+      level,
+      lesson_slug: lessonSlug,
+      word_count: actualWordCount,
+      target_min_words: targetMinWords,
+      target_max_words: targetMaxWords,
+      outcome: "refusal",
+    });
+    throw new Error("Writing feedback request was refused");
+  }
 
   const raw = message?.content ?? "";
-  if (!raw) throw new Error("Writing feedback response was empty");
+
+  if (!raw) {
+    await logWritingUsage(req, data, {
+      level,
+      lesson_slug: lessonSlug,
+      word_count: actualWordCount,
+      target_min_words: targetMinWords,
+      target_max_words: targetMaxWords,
+      outcome: "empty_response",
+    });
+    throw new Error("Writing feedback response was empty");
+  }
 
   let feedback: WritingFeedback;
+
   try {
     feedback = JSON.parse(raw) as WritingFeedback;
   } catch {
+    await logWritingUsage(req, data, {
+      level,
+      lesson_slug: lessonSlug,
+      word_count: actualWordCount,
+      target_min_words: targetMinWords,
+      target_max_words: targetMaxWords,
+      outcome: "invalid_json",
+    });
     throw new Error("Writing feedback response was not valid JSON");
   }
 
-  return { level, lesson_slug: lessonSlug, feedback };
+  const usage = await logWritingUsage(req, data, {
+    level,
+    lesson_slug: lessonSlug,
+    word_count: actualWordCount,
+    target_min_words: targetMinWords,
+    target_max_words: targetMaxWords,
+    outcome: "success",
+  });
+
+  return {
+    level,
+    lesson_slug: lessonSlug,
+    feedback,
+    usage,
+  };
 }
 
 // ===== STT helpers =====
@@ -630,14 +921,14 @@ Deno.serve(async (req) => {
 
     // ===== WRITING FEEDBACK =====
     if (action === "writing_feedback") {
-      const res = await writingFeedback(body);
-      return json({
-        ok: true,
-        action: "writing_feedback",
-        level: res.level,
-        lesson_slug: res.lesson_slug,
-        feedback: res.feedback,
-      }, cors);
+      const res = await writingFeedback(body, req);
+    return json({
+  ok: true,
+  action: "writing_feedback",
+  level: res.level,
+  lesson_slug: res.lesson_slug,
+  feedback: res.feedback,
+}, cors);
     }
 
     // ===== STT =====
